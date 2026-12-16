@@ -3,9 +3,11 @@
 在浏览器里离线预览 `.docx`，尽量贴近 Word / WPS 的原版版面。
 纯前端实现：`docx-preview` + `JSZip`，文档只在本机解析，不上传服务器。
 
+**在线预览：<https://lihaosen-222.github.io/docx-preview/>**
+
 ## 使用
 
-直接双击打开 `index.html`（`file://` 即可，无需安装、无需联网、无需起服务）：
+直接双击打开 `index.html`（`file://` 即可，无需安装、无需联网、无需起服务），或访问上面的在线预览：
 
 - 点击「打开 Word 文件」选择 `.docx`
 - 或把文件拖进页面
