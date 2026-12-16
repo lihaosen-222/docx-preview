@@ -1,0 +1,9 @@
+node_modules/
+.edge-profile*/
+*.log
+.DS_Store
+
+# 本地对比用的真实文档与基准产物，不随仓库分发
+source/
+reference/
+shots/

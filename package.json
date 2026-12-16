@@ -1,0 +1,1 @@
+{"name":"test-docx-preview","private":true,"version":"1.0.0","dependencies":{"docx-preview":"^0.4.1","jszip":"^3.10.1","mupdf":"^1.28.6","pdfjs-dist":"^4.10.38"}}

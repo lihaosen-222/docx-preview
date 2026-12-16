@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Word 文档预览</title>
+  <style>
+    :root {
+      --bar-bg: #ffffff;
+      --stage-bg: #eceef1;
+      --text: #1f2328;
+      --muted: #6b7280;
+      --line: #e5e7eb;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      background: var(--stage-bg);
+      color: var(--text);
+      font: 14px/1.5 -apple-system, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+      display: flex;
+      flex-direction: column;
+    }
+    .toolbar {
+      flex: 0 0 auto;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 10px 16px;
+      background: var(--bar-bg);
+      border-bottom: 1px solid var(--line);
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .brand { font-weight: 600; font-size: 15px; letter-spacing: .2px; margin-right: 4px; }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 32px;
+      padding: 0 12px;
+      border: 1px solid #d0d7de;
+      border-radius: 6px;
+      background: #fff;
+      color: var(--text);
+      font: inherit;
+      cursor: pointer;
+      user-select: none;
+      transition: background .15s, border-color .15s;
+    }
+    .btn:hover:not(:disabled) { background: #f3f4f6; border-color: #b9c0c8; }
+    .btn:disabled { opacity: .45; cursor: default; }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn.primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+    .btn.icon { width: 32px; padding: 0; font-size: 18px; line-height: 1; }
+    .file-name {
+      color: var(--muted);
+      font-size: 13px;
+      max-width: 320px;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+    .spacer { flex: 1 1 auto; }
+    .zoom-group { display: inline-flex; align-items: center; gap: 6px; }
+    .zoom-label { min-width: 48px; text-align: center; color: var(--muted); font-variant-numeric: tabular-nums; font-size: 13px; }
+    .status { font-size: 12px; color: var(--muted); min-width: 64px; text-align: right; }
+
+    .stage {
+      flex: 1 1 auto;
+      overflow: auto;
+      padding: 24px 0 48px;
+      outline: none;
+    }
+    .canvas { display: flex; flex-direction: column; align-items: center; min-width: max-content; }
+    #container { zoom: var(--zoom, 1); }
+    #container:empty { display: none; }
+
+    /* Word documents without an explicit eastAsia theme font fall back to 宋体 for CJK,
+       not to the browser's default sans-serif. docx-preview only maps the Latin theme font. */
+    #container .docx {
+      --docx-minorHAnsi-font: Calibri, "宋体", SimSun, serif;
+      --docx-majorHAnsi-font: Calibri, "宋体", SimSun, serif;
+    }
+    /* Word/WPS squeeze only the trailing punctuation when two full-width punctuation marks are
+       adjacent (e.g. "）："): the second one takes ~0.5em. Glyphs keep their full width. */
+    #container .docx .docx-punct-squeeze { letter-spacing: -0.5em; }
+    /* Word inserts 1/4 em between East Asian ideographs and Latin letters / digits. */
+    #container .docx .docx-autospace { display: inline-block; width: 0.25em; }
+    /* WPS/Word measure ASCII spaces next to CJK text with the East Asian font (宋体: 0.5em),
+       not with Times New Roman (0.25em). */
+    #container .docx .docx-space { font-family: "宋体", SimSun, serif; }
+    /* transient probe used to measure a paragraph's natural single-line width */
+    #container .docx .docx-nowrap-probe, #container .docx .docx-nowrap-probe * { white-space: pre !important; }
+
+    /* docx-preview default wrapper overrides: keep pages, remove library gray box */
+    .docx-wrapper {
+      background: transparent !important;
+      padding: 0 !important;
+      align-items: center;
+    }
+    .docx-wrapper > section.docx {
+      box-shadow: 0 1px 2px rgba(16, 24, 40, .10), 0 8px 24px rgba(16, 24, 40, .14) !important;
+      margin-bottom: 24px !important;
+    }
+
+    .empty {
+      margin: 48px auto 0;
+      width: min(560px, calc(100vw - 32px));
+      padding: 36px 28px;
+      border: 2px dashed #c9ced6;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, .65);
+      text-align: center;
+      color: var(--muted);
+    }
+    .empty h2 { margin: 0 0 8px; font-size: 17px; color: var(--text); font-weight: 600; }
+    .empty p { margin: 6px 0; font-size: 13px; }
+    .empty .tip { margin-top: 14px; font-size: 12px; }
+    .hidden { display: none !important; }
+    body.dragging .stage { background: #e3ebff; }
+
+    .error {
+      margin: 40px auto 0;
+      width: min(620px, calc(100vw - 32px));
+      padding: 16px 18px;
+      border: 1px solid #f5c2c7;
+      border-radius: 8px;
+      background: #fff5f5;
+      color: #842029;
+      font-size: 13px;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <header class="toolbar">
+    <span class="brand">Word 文档预览</span>
+    <button class="btn primary" id="openBtn" type="button">打开 Word 文件</button>
+    <input type="file" id="fileInput" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden>
+    <span class="file-name" id="fileName">未选择文件</span>
+    <div class="spacer"></div>
+    <span class="status" id="status"></span>
+    <div class="zoom-group" aria-label="缩放">
+      <button class="btn icon" id="zoomOut" type="button" title="缩小" disabled>−</button>
+      <span class="zoom-label" id="zoomLabel">100%</span>
+      <button class="btn icon" id="zoomIn" type="button" title="放大" disabled>+</button>
+      <button class="btn" id="zoomFit" type="button" title="适应窗口宽度" disabled>适应宽度</button>
+    </div>
+  </header>
+
+  <main class="stage" id="stage">
+    <div class="canvas">
+      <div id="emptyState" class="empty">
+        <h2>打开一份 .docx 文件</h2>
+        <p>把 Word 文档拖到这里，或点击左上角「打开 Word 文件」。</p>
+        <p class="tip">文件只在本机浏览器中解析，不会上传到任何服务器。</p>
+      </div>
+      <div id="errorBox" class="error hidden"></div>
+      <div id="container"></div>
+    </div>
+  </main>
+
+  <script src="vendor/jszip.min.js"></script>
+  <script src="vendor/docx-preview.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
