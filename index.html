@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Word 文档预览</title>
+  <title>文档预览</title>
   <style>
     :root {
       --bar-bg: #ffffff;
@@ -108,6 +108,15 @@
       margin-bottom: 24px !important;
     }
 
+    /* PDF pages: fixed CSS size at zoom 1, canvas backing store re-rendered on zoom */
+    #container.pdf-mode { display: flex; flex-direction: column; align-items: center; gap: 24px; }
+    .pdf-page {
+      flex: 0 0 auto;
+      background: #fff;
+      box-shadow: 0 1px 2px rgba(16, 24, 40, .10), 0 8px 24px rgba(16, 24, 40, .14);
+    }
+    .pdf-page canvas { display: block; width: 100%; height: 100%; }
+
     .empty {
       margin: 48px auto 0;
       width: min(560px, calc(100vw - 32px));
@@ -139,9 +148,9 @@
 </head>
 <body>
   <header class="toolbar">
-    <span class="brand">Word 文档预览</span>
-    <button class="btn primary" id="openBtn" type="button">打开 Word 文件</button>
-    <input type="file" id="fileInput" accept=".docx,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden>
+    <span class="brand">文档预览</span>
+    <button class="btn primary" id="openBtn" type="button">打开文档</button>
+    <input type="file" id="fileInput" accept=".docx,.pdf,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" hidden>
     <span class="file-name" id="fileName">未选择文件</span>
     <div class="spacer"></div>
     <span class="status" id="status"></span>
@@ -156,8 +165,8 @@
   <main class="stage" id="stage">
     <div class="canvas">
       <div id="emptyState" class="empty">
-        <h2>打开一份 .docx 文件</h2>
-        <p>把 Word 文档拖到这里，或点击左上角「打开 Word 文件」。</p>
+        <h2>打开一份 .docx 或 .pdf 文件</h2>
+        <p>把 Word 或 PDF 文档拖到这里，或点击左上角「打开文档」。</p>
         <p class="tip">文件只在本机浏览器中解析，不会上传到任何服务器。</p>
       </div>
       <div id="errorBox" class="error hidden"></div>

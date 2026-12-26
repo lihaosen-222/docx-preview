@@ -15,9 +15,16 @@
   var btnFit = document.getElementById('zoomFit');
 
   var BASE_PAGE_WIDTH = 794; // A4 width at 96dpi, in CSS px
+  var DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  var PDF_CSS_SCALE = 96 / 72; // PDF points -> CSS px at 96dpi
+  var PDF_MAX_CANVAS_PIXELS = 12e6;
   var zoom = 1;
   var pageCount = 0;
   var renderToken = 0;
+  var openSeq = 0;
+  var pdfState = null;
+  var pdfAssetsPromise = null;
+  var scriptLoads = {};
 
   var RENDER_OPTIONS = {
     className: 'docx',
@@ -51,13 +58,14 @@
     zoom = Math.min(2.5, Math.max(0.4, Math.round(next * 100) / 100));
     container.style.setProperty('--zoom', String(zoom));
     zoomLabel.textContent = Math.round(zoom * 100) + '%';
+    if (pdfState) schedulePdfRefresh();
     btnOut.disabled = zoom <= 0.4;
     btnIn.disabled = zoom >= 2.5;
   }
 
   function fitWidth() {
     if (!pageCount) return;
-    var page = container.querySelector('section.docx');
+    var page = container.querySelector('section.docx, .pdf-page');
     var pageWidth = page ? page.getBoundingClientRect().width / zoom : BASE_PAGE_WIDTH;
     var available = stage.clientWidth - 48;
     applyZoom(Math.min(1.5, available / pageWidth));
@@ -407,18 +415,29 @@
     }
   }
 
-  async function renderDocx(blob, name) {
-    var token = ++renderToken;
+  function resetView(name) {
+    teardownPdf();
     clearError();
     container.innerHTML = '';
+    container.classList.remove('pdf-mode');
     container.style.removeProperty('--zoom');
     emptyState.classList.add('hidden');
     fileNameEl.textContent = name || '未命名文档';
     fileNameEl.title = name || '';
-    setStatus('正在解析…');
+    stage.scrollTop = 0;
+    stage.scrollLeft = 0;
     zoom = 1;
+    zoomLabel.textContent = '100%';
     pageCount = 0;
     updateControls();
+    document.documentElement.dataset.rendered = '';
+    document.documentElement.dataset.pages = '';
+  }
+
+  async function renderDocx(blob, name) {
+    var token = ++renderToken;
+    resetView(name);
+    setStatus('正在解析…');
 
     try {
       var started = performance.now();
@@ -454,14 +473,278 @@
     }
   }
 
+  function loadScript(src) {
+    if (!scriptLoads[src]) {
+      scriptLoads[src] = new Promise(function (resolve, reject) {
+        var s = document.createElement('script');
+        s.src = src;
+        s.onload = function () { resolve(); };
+        s.onerror = function () { delete scriptLoads[src]; reject(new Error('无法加载 ' + src)); };
+        document.head.appendChild(s);
+      });
+    }
+    return scriptLoads[src];
+  }
+
+  async function ensurePdfJs() {
+    if (!window.pdfjsLib) await loadScript('vendor/pdf.min.js');
+    // Browsers block Worker creation from file://; loading the worker as a classic script
+    // makes pdf.js fall back to its main-thread implementation instead.
+    if (location.protocol === 'file:') await loadScript('vendor/pdf.worker.min.js');
+    window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
+  }
+
+  function ensurePdfAssets() {
+    if (window.__pdfjsOfflineAssets) return Promise.resolve(window.__pdfjsOfflineAssets);
+    if (!pdfAssetsPromise) {
+      pdfAssetsPromise = loadScript('vendor/pdf-offline-assets.js').then(function () {
+        if (!window.__pdfjsOfflineAssets) throw new Error('PDF 离线资源加载失败');
+        return window.__pdfjsOfflineAssets;
+      });
+    }
+    return pdfAssetsPromise;
+  }
+
+  function base64ToBytes(b64) {
+    var bin = atob(b64);
+    var bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+
+  // Serves CMap / standard font data from the bundled JS assets, so PDFs with
+  // non-embedded CJK fonts also render when the page is opened from disk.
+  function PdfCMapReaderFactory() {}
+  PdfCMapReaderFactory.prototype.fetch = function (params) {
+    return ensurePdfAssets().then(function (assets) {
+      var b64 = assets.cmaps[params.name];
+      if (!b64) throw new Error('缺少 CMap 数据：' + params.name);
+      return { cMapData: base64ToBytes(b64), isCompressed: true };
+    });
+  };
+
+  function PdfStandardFontDataFactory() {}
+  PdfStandardFontDataFactory.prototype.fetch = function (params) {
+    return ensurePdfAssets().then(function (assets) {
+      var b64 = assets.fonts[params.filename];
+      if (!b64) throw new Error('缺少字体数据：' + params.filename);
+      return base64ToBytes(b64);
+    });
+  };
+
+  async function openPdfDocument(bytes, token) {
+    var password;
+    for (var attempt = 0; attempt < 4; attempt++) {
+      try {
+        return await window.pdfjsLib.getDocument({
+          data: bytes.slice(),
+          password: password,
+          isEvalSupported: false,
+          CMapReaderFactory: PdfCMapReaderFactory,
+          StandardFontDataFactory: PdfStandardFontDataFactory
+        }).promise;
+      } catch (err) {
+        if (!err || err.name !== 'PasswordException' || token !== renderToken) throw err;
+        var input = window.prompt(err.code === 2 ? '密码不正确，请重新输入 PDF 密码：' : '该 PDF 已加密，请输入打开密码：');
+        if (input === null) throw new Error('已取消输入密码');
+        password = input;
+      }
+    }
+    throw new Error('密码错误次数过多');
+  }
+
+  function teardownPdf() {
+    if (!pdfState) return;
+    var state = pdfState;
+    pdfState = null;
+    clearTimeout(state.zoomTimer);
+    if (state.observer) state.observer.disconnect();
+    state.pages.forEach(function (el) {
+      var s = el._pdf;
+      if (s && s.task) { try { s.task.cancel(); } catch (e) {} }
+    });
+    try { state.doc.destroy(); } catch (e) {}
+  }
+
+  function releasePdfPage(el) {
+    var s = el._pdf;
+    if (!s) return;
+    if (s.task) { try { s.task.cancel(); } catch (e) {} }
+    var canvas = el.firstElementChild;
+    if (canvas) { canvas.width = 0; canvas.height = 0; }
+    s.renderedZoom = 0;
+  }
+
+  function renderPdfPage(el, token) {
+    var s = el._pdf;
+    if (!s || token !== renderToken || !pdfState) return Promise.resolve();
+    if (s.rendering) return s.pending;
+    if (s.failed || s.renderedZoom === zoom) return Promise.resolve();
+
+    var targetZoom = zoom;
+    s.rendering = true;
+    s.pending = (async function () {
+      var canvas = el.firstElementChild;
+      try {
+        var page = s.page || (s.page = await pdfState.doc.getPage(s.num));
+        if (token !== renderToken) return;
+        var dpr = Math.min(window.devicePixelRatio || 1, 3);
+        var scale = PDF_CSS_SCALE * dpr * targetZoom;
+        var cap = Math.sqrt(PDF_MAX_CANVAS_PIXELS / (s.viewport.width * s.viewport.height));
+        if (scale > cap) scale = cap;
+        var viewport = page.getViewport({ scale: scale });
+        canvas.width = Math.max(1, Math.floor(viewport.width));
+        canvas.height = Math.max(1, Math.floor(viewport.height));
+        var task = page.render({ canvasContext: canvas.getContext('2d', { alpha: false }), viewport: viewport, background: '#ffffff' });
+        s.task = task;
+        try {
+          await task.promise;
+        } finally {
+          if (s.task === task) s.task = null;
+        }
+        if (token !== renderToken) return;
+        s.renderedZoom = targetZoom;
+      } catch (err) {
+        if (!err || err.name !== 'RenderingCancelledException') {
+          s.failed = true;
+          console.error('PDF page ' + s.num + ' render failed:', err);
+        }
+      } finally {
+        s.rendering = false;
+        s.pending = null;
+        if (token === renderToken && s.visible && !s.failed && s.renderedZoom !== zoom) {
+          renderPdfPage(el, token);
+        }
+      }
+    })();
+    return s.pending;
+  }
+
+  function schedulePdfRefresh() {
+    if (!pdfState) return;
+    pdfState.pages.forEach(function (el) {
+      var s = el._pdf;
+      if (s && s.task) { try { s.task.cancel(); } catch (e) {} }
+    });
+    clearTimeout(pdfState.zoomTimer);
+    pdfState.zoomTimer = setTimeout(function () {
+      if (!pdfState) return;
+      var token = renderToken;
+      pdfState.pages.forEach(function (el) {
+        if (el._pdf && el._pdf.visible) renderPdfPage(el, token);
+      });
+    }, 150);
+  }
+
+  async function renderPdf(buffer, name) {
+    var token = ++renderToken;
+    resetView(name);
+    setStatus('正在解析…');
+    try {
+      var started = performance.now();
+      await ensurePdfJs();
+      if (token !== renderToken) return;
+      var bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+      var doc = await openPdfDocument(bytes, token);
+      if (token !== renderToken) { try { doc.destroy(); } catch (e) {} return; }
+
+      var pages = [];
+      for (var i = 1; i <= doc.numPages; i++) {
+        var page = await doc.getPage(i);
+        if (token !== renderToken) { try { doc.destroy(); } catch (e) {} return; }
+        var viewport = page.getViewport({ scale: 1 });
+        var el = document.createElement('div');
+        el.className = 'pdf-page';
+        el.dataset.page = String(i);
+        el.style.width = (viewport.width * PDF_CSS_SCALE) + 'px';
+        el.style.height = (viewport.height * PDF_CSS_SCALE) + 'px';
+        el.appendChild(document.createElement('canvas'));
+        el._pdf = { num: i, page: page, viewport: viewport, visible: false, rendering: false, pending: null, task: null, renderedZoom: 0, failed: false };
+        pages.push(el);
+      }
+
+      pdfState = { doc: doc, pages: pages, observer: null, zoomTimer: 0 };
+      container.classList.add('pdf-mode');
+      pages.forEach(function (el) { container.appendChild(el); });
+      pageCount = doc.numPages;
+      applyZoom(1);
+      updateControls();
+
+      var stageRect = stage.getBoundingClientRect();
+      var margin = 800;
+      var initial = pages.filter(function (el) {
+        var r = el.getBoundingClientRect();
+        return r.bottom > stageRect.top - margin && r.top < stageRect.bottom + margin;
+      });
+      initial.forEach(function (el) { el._pdf.visible = true; });
+
+      if ('IntersectionObserver' in window) {
+        pdfState.observer = new IntersectionObserver(function (entries) {
+          entries.forEach(function (entry) {
+            var el = entry.target;
+            var s = el._pdf;
+            if (!s || !pdfState) return;
+            s.visible = entry.isIntersecting;
+            if (s.visible) renderPdfPage(el, renderToken);
+            else releasePdfPage(el);
+          });
+        }, { root: stage, rootMargin: margin + 'px 0px' });
+        pages.forEach(function (el) { pdfState.observer.observe(el); });
+      } else {
+        pages.forEach(function (el) { el._pdf.visible = true; });
+        initial = pages;
+      }
+
+      await Promise.all(initial.map(function (el) { return renderPdfPage(el, token); }));
+      if (token !== renderToken) return;
+      setStatus('共 ' + doc.numPages + ' 页 · ' + Math.round(performance.now() - started) + ' ms');
+      document.documentElement.dataset.rendered = 'true';
+      document.documentElement.dataset.pages = String(doc.numPages);
+    } catch (err) {
+      if (token !== renderToken) return;
+      console.error('PDF render failed:', err);
+      setStatus('渲染失败');
+      document.documentElement.dataset.rendered = 'error';
+      showError('无法渲染该 PDF：' + (err && err.message ? err.message : String(err)));
+    }
+  }
+
+  // Dispatch by magic bytes so renamed files still open; fall back to file extension.
+  function sniffKind(buffer) {
+    var b = new Uint8Array(buffer, 0, Math.min(buffer.byteLength, 8));
+    if (b.length >= 5 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46 && b[4] === 0x2D) return 'pdf';
+    if (b.length >= 4 && b[0] === 0x50 && b[1] === 0x4B && (b[2] === 0x03 || b[2] === 0x05)) return 'docx';
+    if (b.length >= 4 && b[0] === 0xD0 && b[1] === 0xCF && b[2] === 0x11 && b[3] === 0xE0) return 'doc';
+    return '';
+  }
+
+  function openBuffer(buffer, name) {
+    var kind = sniffKind(buffer);
+    if (!kind) {
+      if (/\.pdf$/i.test(name)) kind = 'pdf';
+      else if (/\.docx$/i.test(name)) kind = 'docx';
+    }
+    if (kind === 'pdf') return renderPdf(buffer, name);
+    if (kind === 'docx') return renderDocx(new Blob([buffer], { type: DOCX_MIME }), name);
+    if (kind === 'doc') {
+      showError('不支持旧版 .doc 格式，请先另存为 .docx 或 PDF 再预览。');
+      return Promise.resolve();
+    }
+    showError('仅支持 .docx 和 .pdf 文件，请先将其他格式（如 .doc）另存为 .docx 或 PDF。');
+    return Promise.resolve();
+  }
+
   async function loadFromUrl(url, name) {
+    var seq = ++openSeq;
     setStatus('正在加载…');
     try {
       var res = await fetch(url, { cache: 'no-store' });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       var buf = await res.arrayBuffer();
-      await renderDocx(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }), name || url.split('/').pop());
+      if (seq !== openSeq) return;
+      await openBuffer(buf, name || url.split('/').pop());
     } catch (err) {
+      if (seq !== openSeq) return;
       setStatus('加载失败');
       document.documentElement.dataset.rendered = 'error';
       showError('无法加载文档：' + (err && err.message ? err.message : String(err)));
@@ -470,11 +753,13 @@
 
   function handleFile(file) {
     if (!file) return;
-    if (!/\.docx$/i.test(file.name)) {
-      showError('仅支持 .docx 文件，请先将 .doc 另存为 .docx。');
-      return;
-    }
-    renderDocx(file, file.name);
+    var seq = ++openSeq;
+    file.arrayBuffer().then(function (buffer) {
+      if (seq === openSeq) openBuffer(buffer, file.name);
+    }).catch(function (err) {
+      if (seq !== openSeq) return;
+      showError('无法读取文件：' + (err && err.message ? err.message : String(err)));
+    });
   }
 
   openBtn.addEventListener('click', function () { fileInput.click(); });
